@@ -6,12 +6,17 @@
 
 #include <stdio.h>
 
-#include "../../src/common/pico_base_headers/include/pico/types.h"
-#include "../../src/common/pico_time/include/pico/time.h"
-#include "../../src/rp2_common/hardware_sync_spin_lock/include/hardware/sync/spin_lock.h"
+#include "pico/time.h"
 #include "pico/lock_core.h"
+#include "pico/multicore.h"
 #include "pico/test.h"
 #include "pico/stdio.h"
+#include "pico/sync.h"
+
+// Note in this test, the main thing is that the processor doesn't spin - the actual number of loops
+// when successfully coming to a sleep is between 1 and 5 depending on platform/core etc. and the reasoning
+// is left as an exercise for the reader!
+#define MAX_WAITS 5
 
 PICOTEST_MODULE_NAME("SYNC", "sync test");
 
@@ -28,42 +33,39 @@ int64_t notify_lock_with_flag(__unused alarm_id_t id, void *user_data) {
     return 0;
 }
 
-static lock_core_t sleep_notifier;
-
 static int64_t sleep_until_callback(__unused alarm_id_t id, __unused void *user_data) {
-    uint32_t save = spin_lock_blocking(sleep_notifier.spin_lock);
-    lock_internal_spin_unlock_with_notify(&sleep_notifier, save);
+    // note: this implementation is a copy of the code from pico_time/time.c and should be kept in sync
+    __sev();
     return 0;
 }
 
-int main() {
-    stdio_init_all();
+static semaphore_t core1_sem;
 
-    PICOTEST_START();
 
+static int do_test(void) {
+    int core_num = get_core_num();
+    printf("=== Test on core %d ===\n", core_num);
 
     PICOTEST_START_SECTION("check low power lock_core wait loop with timeout");
-        #if PICO_USE_SW_SPIN_LOCKS
-            // looping twice (rather than once) is an implementation detail, however we shouldn't loop continuously (i.e. we should __wfe)
-            #define EXPECTED_TIMEOUT_WAITS 2
-        #else
-            // note that without sw spin locks we wait an extra time (an extra SEV doesn't get eaten)
-            #define EXPECTED_TIMEOUT_WAITS 3
-        #endif
-        lock_core_t lock;
-        lock_init(&lock, 0);
-        absolute_time_t until = make_timeout_time_ms(50);
-        int wait_count = 0;
-        do {
-            uint32_t save = spin_lock_blocking(lock.spin_lock);
-            wait_count++;
-            if (lock_internal_spin_unlock_with_best_effort_wait_or_timeout(&lock, save, until)) break;
-        } while (true);
-        printf("Waited %d times\n", wait_count);
-        PICOTEST_CHECK(wait_count == EXPECTED_TIMEOUT_WAITS, "Expected exactly " __XSTRING(EXPECTED_TIMEOUT_WAITS) " waits");
+    // note: this implementation is implemented in a similar functions to mutex_enter_block_until(),
+    //       sem_acquire_block_until() etc. and should be updated if they are
+    lock_core_t lock;
+    lock_init(&lock, 0);
+    absolute_time_t until = make_timeout_time_ms(50);
+    int wait_count = 0;
+    do {
+        uint32_t save = spin_lock_blocking(lock.spin_lock);
+        wait_count++;
+        if (lock_internal_spin_unlock_with_best_effort_wait_or_timeout(&lock, save, until)) break;
+    } while (true);
+    printf("Waited %d times\n", wait_count);
+
+    PICOTEST_CHECK(wait_count < MAX_WAITS, "Expected <= %d waits", MAX_WAITS);
     PICOTEST_END_SECTION();
 
     PICOTEST_START_SECTION("check low power lock_core wait loop without timeout");
+    // note: this implementation is implemented in a similar functions to mutex_enter_blocking(),
+    //       sem_acquire_blocking() etc. and should be updated if they are
     lock_with_flag_t lock_with_flag;
     lock_init(&lock_with_flag.lock, 0);
     lock_with_flag.flag = false;
@@ -80,12 +82,11 @@ int main() {
         lock_internal_spin_unlock_with_wait(&lock_with_flag.lock, save);
     } while (true);
     printf("Waited %d times\n", wait_count);
-    PICOTEST_CHECK(wait_count == 1, "Expected exactly 1 wait");
+    PICOTEST_CHECK(wait_count < MAX_WAITS, "Expected <= %d waits", MAX_WAITS);
     PICOTEST_END_SECTION();
 
     PICOTEST_START_SECTION("check low power sleep loop");
-    // note sleep implementation taken from pico_ime
-    lock_init(&sleep_notifier, PICO_SPINLOCK_ID_TIMER);
+    // note: this sleep implementation is a copy of the code from pico_time/time.c and should be kept in sync
     int wait_count = 0;
     absolute_time_t t = make_timeout_time_ms(500);
     uint64_t t_us = to_us_since_boot(t);
@@ -98,24 +99,61 @@ int main() {
         if (add_alarm_at(t_before, sleep_until_callback, NULL, false) >= 0) {
             // able to add alarm for just before the time
             while (!time_reached(t_before)) {
-                uint32_t save = spin_lock_blocking(sleep_notifier.spin_lock);
-                lock_internal_spin_unlock_with_wait(&sleep_notifier, save);
+                __wfe();
                 wait_count++;
             }
         }
     }
     printf("Waited %d times\n", wait_count);
-    #undef EXPECTED_TIMEOUT_WAITS
-    #if PICO_USE_SW_SPIN_LOCKS
-        // looping twice (rather than once) is an implementation detail, however we shouldn't loop continuously (i.e. we should __wfe)
-    #define EXPECTED_TIMEOUT_WAITS 1
-    #else
-        // note that without sw spin locks we wait an extra time (an extra SEV doesn't get eaten)
-    #define EXPECTED_TIMEOUT_WAITS 2
-    #endif
-
-    PICOTEST_CHECK(wait_count == EXPECTED_TIMEOUT_WAITS, "Expected exactly " __XSTRING(EXPECTED_TIMEOUT_WAITS) " waits");
+    PICOTEST_CHECK(wait_count < MAX_WAITS, "Expected <= %d waits", MAX_WAITS);
     PICOTEST_END_SECTION();
+
+    PICOTEST_START_SECTION("check repeated deadline issue");
+    // Run one wait to completion so the deadline is cached inside
+    // best_effort_wfe_or_timeout() and its one-shot alarm has fired, leaving the
+    // default alarm pool empty and the hardware alarm disarmed.
+    absolute_time_t deadline = make_timeout_time_ms(100);
+    while (!best_effort_wfe_or_timeout(deadline)) tight_loop_contents();
+    PICOTEST_CHECK(time_reached(deadline), "Expected to reach timeout");
+    printf("deadline %lld us cached and expired\n", (long long)to_us_since_boot(deadline));
+
+    // Wait on the same, now expired, deadline again. Several iterations are needed to
+    // drain any latched events before the hang shows itself.
+    for (int i = 1; i <= 5; i++) {
+        printf("call %d\n", i);
+        bool reached = best_effort_wfe_or_timeout(deadline);
+        PICOTEST_CHECK(reached, "Expected to reach timeout");
+    }
+
+    // The same hole via the path seen in the field.
+    printf("sem_acquire_block_until on the expired deadline\n");
+    semaphore_t sem;
+    sem_init(&sem, 0, 1);
+    bool acquired = sem_acquire_block_until(&sem, deadline);
+    PICOTEST_CHECK(!acquired, "Expected not to acquire semaphore");
+
+    PICOTEST_END_SECTION();
+    return picotest_error_code;
+}
+
+int core1_picotest_error_code;
+void core1_func() {
+    core1_picotest_error_code = do_test();
+    sem_release(&core1_sem);
+}
+
+int main() {
+    stdio_init_all();
+
+    PICOTEST_START();
+
+    picotest_error_code = do_test();
+    if (!picotest_error_code) {
+        multicore_launch_core1(core1_func);
+        sem_init(&core1_sem, 0, 1);
+        sem_acquire_blocking(&core1_sem);
+        picotest_error_code = core1_picotest_error_code;
+    }
 
     PICOTEST_END_TEST();
 }
